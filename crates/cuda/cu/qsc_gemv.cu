@@ -715,6 +715,7 @@ LF_DEV void qsc_gemv_spec_2r_impl(const QscLinearArgs& a) {
     const uint8_t* rp1 = has_r1 ? (rp0 + rp_stride) : rp0;
 
     int n_b32 = a.k >> 5;
+    int n_b32_round = (n_b32 + 31) & ~31;
     int k4 = a.k >> 2;
     int k16 = a.k >> 4;
     const int32_t* xq4 = (const int32_t*)a.x;
@@ -726,118 +727,127 @@ LF_DEV void qsc_gemv_spec_2r_impl(const QscLinearArgs& a) {
 #pragma unroll
     for (int p = 0; p < M; ++p) { acc0[p] = 0.f; acc1[p] = 0.f; }
 
-    for (int b32 = lane; b32 < n_b32; b32 += 32) {
+    for (int b32 = lane; b32 < n_b32_round; b32 += 32) {
         int blk = b32 >> 3;
         int ib32 = b32 & 7;
         int s0 = b32 * 2;
+        bool valid = (b32 < n_b32);
 
         // Preload M tokens' `xlo/xhi` + `ds` ONCE in registers and share across both `r0` and `r1`!
         int4 xlo_m[M], xhi_m[M];
         float dx_m[M], sx_m[M];
+        if (valid) {
 #pragma unroll
-        for (int p = 0; p < M; ++p) {
-            const int32_t* xp = xq4 + (int64_t)p * k4 + s0 * 4;
-            xlo_m[p] = __ldg((const int4*)xp);
-            xhi_m[p] = __ldg((const int4*)(xp + 4));
-            float2 d0 = __ldg(xds + (int64_t)p * k16 + s0);
-            dx_m[p] = d0.x;
-            if constexpr (FMT == QSC_FMT_Q4K || FMT == QSC_FMT_Q5K) {
-                sx_m[p] = d0.y + __ldg(xds + (int64_t)p * k16 + s0 + 1).y;
+            for (int p = 0; p < M; ++p) {
+                const int32_t* xp = xq4 + (int64_t)p * k4 + s0 * 4;
+                xlo_m[p] = __ldg((const int4*)xp);
+                xhi_m[p] = __ldg((const int4*)(xp + 4));
+                float2 d0 = __ldg(xds + (int64_t)p * k16 + s0);
+                dx_m[p] = d0.x;
+                if constexpr (FMT == QSC_FMT_Q4K || FMT == QSC_FMT_Q5K) {
+                    sx_m[p] = d0.y + __ldg(xds + (int64_t)p * k16 + s0 + 1).y;
+                }
             }
         }
 
         auto accum_row = [&](const uint8_t* rc, const uint8_t* rp, float (&acc)[M]) {
             if constexpr (FMT == QSC_FMT_IQ4XS) {
-                uint2 p2 = (ib32 == 0) ? __ldcs((const uint2*)(rp + (int64_t)blk * 8)) : make_uint2(0u, 0u);
+                uint2 p2 = (valid && ib32 == 0) ? __ldcs((const uint2*)(rp + (int64_t)blk * 8)) : make_uint2(0u, 0u);
                 p2.x = __shfl_sync(0xffffffffu, p2.x, src_lane);
                 p2.y = __shfl_sync(0xffffffffu, p2.y, src_lane);
-                float d = __half2float(__ushort_as_half((uint16_t)(p2.x & 0xFFFFu)));
-                uint32_t ls = ((p2.y >> (4 * ib32)) & 0xFu) | ((((p2.x >> 16) >> (2 * ib32)) & 3u) << 4);
-                float dl = d * ((float)ls - 32.f) * tsc;
-                uint4 raw = qsc_ldcs_l2_256_u4((const uint4*)(rc + (int64_t)blk * 128 + ib32 * 16));
-                uint32_t wl0 = qsc_iq4nl_4(raw.x & 0x0F0F0F0Fu), wl1 = qsc_iq4nl_4(raw.y & 0x0F0F0F0Fu);
-                uint32_t wl2 = qsc_iq4nl_4(raw.z & 0x0F0F0F0Fu), wl3 = qsc_iq4nl_4(raw.w & 0x0F0F0F0Fu);
-                uint32_t wh0 = qsc_iq4nl_4((raw.x >> 4) & 0x0F0F0F0Fu), wh1 = qsc_iq4nl_4((raw.y >> 4) & 0x0F0F0F0Fu);
-                uint32_t wh2 = qsc_iq4nl_4((raw.z >> 4) & 0x0F0F0F0Fu), wh3 = qsc_iq4nl_4((raw.w >> 4) & 0x0F0F0F0Fu);
+                if (valid) {
+                    float d = __half2float(__ushort_as_half((uint16_t)(p2.x & 0xFFFFu)));
+                    uint32_t ls = ((p2.y >> (4 * ib32)) & 0xFu) | ((((p2.x >> 16) >> (2 * ib32)) & 3u) << 4);
+                    float dl = d * ((float)ls - 32.f) * tsc;
+                    uint4 raw = qsc_ldcs_l2_256_u4((const uint4*)(rc + (int64_t)blk * 128 + ib32 * 16));
+                    uint32_t wl0 = qsc_iq4nl_4(raw.x & 0x0F0F0F0Fu), wl1 = qsc_iq4nl_4(raw.y & 0x0F0F0F0Fu);
+                    uint32_t wl2 = qsc_iq4nl_4(raw.z & 0x0F0F0F0Fu), wl3 = qsc_iq4nl_4(raw.w & 0x0F0F0F0Fu);
+                    uint32_t wh0 = qsc_iq4nl_4((raw.x >> 4) & 0x0F0F0F0Fu), wh1 = qsc_iq4nl_4((raw.y >> 4) & 0x0F0F0F0Fu);
+                    uint32_t wh2 = qsc_iq4nl_4((raw.z >> 4) & 0x0F0F0F0Fu), wh3 = qsc_iq4nl_4((raw.w >> 4) & 0x0F0F0F0Fu);
 #pragma unroll
-                for (int p = 0; p < M; ++p) {
-                    int id = __dp4a((int)wl0, xlo_m[p].x, __dp4a((int)wl1, xlo_m[p].y, __dp4a((int)wl2, xlo_m[p].z, __dp4a((int)wl3, xlo_m[p].w, 0))));
-                    id     = __dp4a((int)wh0, xhi_m[p].x, __dp4a((int)wh1, xhi_m[p].y, __dp4a((int)wh2, xhi_m[p].z, __dp4a((int)wh3, xhi_m[p].w, id))));
-                    acc[p] = fmaf(dl * dx_m[p], (float)id, acc[p]);
+                    for (int p = 0; p < M; ++p) {
+                        int id = __dp4a((int)wl0, xlo_m[p].x, __dp4a((int)wl1, xlo_m[p].y, __dp4a((int)wl2, xlo_m[p].z, __dp4a((int)wl3, xlo_m[p].w, 0))));
+                        id     = __dp4a((int)wh0, xhi_m[p].x, __dp4a((int)wh1, xhi_m[p].y, __dp4a((int)wh2, xhi_m[p].z, __dp4a((int)wh3, xhi_m[p].w, id))));
+                        acc[p] = fmaf(dl * dx_m[p], (float)id, acc[p]);
+                    }
                 }
             } else if constexpr (FMT == QSC_FMT_Q4K || FMT == QSC_FMT_Q5K) {
-                uint4 hdr = (ib32 == 0) ? __ldcs((const uint4*)(rp + (int64_t)blk * 16)) : make_uint4(0u, 0u, 0u, 0u);
+                uint4 hdr = (valid && ib32 == 0) ? __ldcs((const uint4*)(rp + (int64_t)blk * 16)) : make_uint4(0u, 0u, 0u, 0u);
                 hdr.x = __shfl_sync(0xffffffffu, hdr.x, src_lane);
                 hdr.y = __shfl_sync(0xffffffffu, hdr.y, src_lane);
                 hdr.z = __shfl_sync(0xffffffffu, hdr.z, src_lane);
                 hdr.w = __shfl_sync(0xffffffffu, hdr.w, src_lane);
-                float d = __half2float(__ushort_as_half((uint16_t)(hdr.x & 0xFFFFu)));
-                float mn = __half2float(__ushort_as_half((uint16_t)(hdr.x >> 16)));
-                uint8_t sc6, mn6;
-                qsc_scale_min_k4_u4(ib32, hdr, sc6, mn6);
-                float dl = d * (float)sc6 * tsc;
-                float ml = mn * (float)mn6 * tsc;
-                int sh = (ib32 & 1) * 4;
-                const uint8_t* qlp = rc + (int64_t)blk * ((FMT == QSC_FMT_Q5K) ? 160 : 128) + ((FMT == QSC_FMT_Q5K) ? 32 : 0) + (ib32 >> 1) * 32;
-                uint4 v0 = qsc_ldcs_l2_256_u4((const uint4*)(qlp + 0));
-                uint32_t w0 = (v0.x >> sh) & 0x0F0F0F0Fu, w1 = (v0.y >> sh) & 0x0F0F0F0Fu;
-                uint32_t w2 = (v0.z >> sh) & 0x0F0F0F0Fu, w3 = (v0.w >> sh) & 0x0F0F0F0Fu;
-                if constexpr (FMT == QSC_FMT_Q5K) {
-                    uint4 h0 = qsc_ldcs_l2_256_u4((const uint4*)(rc + (int64_t)blk * 160));
-                    w0 |= (((h0.x >> ib32) & 0x01010101u) << 4); w1 |= (((h0.y >> ib32) & 0x01010101u) << 4);
-                    w2 |= (((h0.z >> ib32) & 0x01010101u) << 4); w3 |= (((h0.w >> ib32) & 0x01010101u) << 4);
-                }
-                int id0[M];
+                if (valid) {
+                    float d = __half2float(__ushort_as_half((uint16_t)(hdr.x & 0xFFFFu)));
+                    float mn = __half2float(__ushort_as_half((uint16_t)(hdr.x >> 16)));
+                    uint8_t sc6, mn6;
+                    qsc_scale_min_k4_u4(ib32, hdr, sc6, mn6);
+                    float dl = d * (float)sc6 * tsc;
+                    float ml = mn * (float)mn6 * tsc;
+                    int sh = (ib32 & 1) * 4;
+                    const uint8_t* qlp = rc + (int64_t)blk * ((FMT == QSC_FMT_Q5K) ? 160 : 128) + ((FMT == QSC_FMT_Q5K) ? 32 : 0) + (ib32 >> 1) * 32;
+                    uint4 v0 = qsc_ldcs_l2_256_u4((const uint4*)(qlp + 0));
+                    uint32_t w0 = (v0.x >> sh) & 0x0F0F0F0Fu, w1 = (v0.y >> sh) & 0x0F0F0F0Fu;
+                    uint32_t w2 = (v0.z >> sh) & 0x0F0F0F0Fu, w3 = (v0.w >> sh) & 0x0F0F0F0Fu;
+                    if constexpr (FMT == QSC_FMT_Q5K) {
+                        uint4 h0 = qsc_ldcs_l2_256_u4((const uint4*)(rc + (int64_t)blk * 160));
+                        w0 |= (((h0.x >> ib32) & 0x01010101u) << 4); w1 |= (((h0.y >> ib32) & 0x01010101u) << 4);
+                        w2 |= (((h0.z >> ib32) & 0x01010101u) << 4); w3 |= (((h0.w >> ib32) & 0x01010101u) << 4);
+                    }
+                    int id0[M];
 #pragma unroll
-                for (int p = 0; p < M; ++p) {
-                    id0[p] = __dp4a((int)w0, xlo_m[p].x, __dp4a((int)w1, xlo_m[p].y, __dp4a((int)w2, xlo_m[p].z, __dp4a((int)w3, xlo_m[p].w, 0))));
-                }
-                uint4 v1 = qsc_ldcs_l2_256_u4((const uint4*)(qlp + 16));
-                w0 = (v1.x >> sh) & 0x0F0F0F0Fu; w1 = (v1.y >> sh) & 0x0F0F0F0Fu;
-                w2 = (v1.z >> sh) & 0x0F0F0F0Fu; w3 = (v1.w >> sh) & 0x0F0F0F0Fu;
-                if constexpr (FMT == QSC_FMT_Q5K) {
-                    uint4 h1 = qsc_ldcs_l2_256_u4((const uint4*)(rc + (int64_t)blk * 160 + 16));
-                    w0 |= (((h1.x >> ib32) & 0x01010101u) << 4); w1 |= (((h1.y >> ib32) & 0x01010101u) << 4);
-                    w2 |= (((h1.z >> ib32) & 0x01010101u) << 4); w3 |= (((h1.w >> ib32) & 0x01010101u) << 4);
-                }
+                    for (int p = 0; p < M; ++p) {
+                        id0[p] = __dp4a((int)w0, xlo_m[p].x, __dp4a((int)w1, xlo_m[p].y, __dp4a((int)w2, xlo_m[p].z, __dp4a((int)w3, xlo_m[p].w, 0))));
+                    }
+                    uint4 v1 = qsc_ldcs_l2_256_u4((const uint4*)(qlp + 16));
+                    w0 = (v1.x >> sh) & 0x0F0F0F0Fu; w1 = (v1.y >> sh) & 0x0F0F0F0Fu;
+                    w2 = (v1.z >> sh) & 0x0F0F0F0Fu; w3 = (v1.w >> sh) & 0x0F0F0F0Fu;
+                    if constexpr (FMT == QSC_FMT_Q5K) {
+                        uint4 h1 = qsc_ldcs_l2_256_u4((const uint4*)(rc + (int64_t)blk * 160 + 16));
+                        w0 |= (((h1.x >> ib32) & 0x01010101u) << 4); w1 |= (((h1.y >> ib32) & 0x01010101u) << 4);
+                        w2 |= (((h1.z >> ib32) & 0x01010101u) << 4); w3 |= (((h1.w >> ib32) & 0x01010101u) << 4);
+                    }
 #pragma unroll
-                for (int p = 0; p < M; ++p) {
-                    int id = __dp4a((int)w0, xhi_m[p].x, __dp4a((int)w1, xhi_m[p].y, __dp4a((int)w2, xhi_m[p].z, __dp4a((int)w3, xhi_m[p].w, id0[p]))));
-                    acc[p] = fmaf(dl * dx_m[p], (float)id, fmaf(-ml, sx_m[p], acc[p]));
+                    for (int p = 0; p < M; ++p) {
+                        int id = __dp4a((int)w0, xhi_m[p].x, __dp4a((int)w1, xhi_m[p].y, __dp4a((int)w2, xhi_m[p].z, __dp4a((int)w3, xhi_m[p].w, id0[p]))));
+                        acc[p] = fmaf(dl * dx_m[p], (float)id, fmaf(-ml, sx_m[p], acc[p]));
+                    }
                 }
             } else if constexpr (FMT == QSC_FMT_Q6K) {
-                int half128 = ib32 >> 2;
-                int q_grp = ib32 & 3;
-                const uint8_t* pp = rp + (int64_t)blk * 18;
-                const uint8_t* bc = rc + (int64_t)blk * 192;
-                const uint8_t* qlp = bc + half128 * 64 + (q_grp & 1) * 32;
-                const uint8_t* qhp = bc + 128 + half128 * 32;
-                float d = qsc_f16_ua(pp + 16) * tsc;
-                float d0 = d * (float)(int8_t)__ldg(pp + half128 * 8 + q_grp * 2 + 0);
-                float d1 = d * (float)(int8_t)__ldg(pp + half128 * 8 + q_grp * 2 + 1);
-                int nib_sh = (q_grp >> 1) * 4;
-                int qh_sh = q_grp * 2;
-                uint4 ql0 = qsc_ldcs_l2_256_u4((const uint4*)(qlp + 0));
-                uint4 qh0 = qsc_ldcs_l2_256_u4((const uint4*)(qhp + 0));
-                uint32_t w0 = qsc_sub32_4(((ql0.x >> nib_sh) & 0x0F0F0F0Fu) | (((qh0.x >> qh_sh) & 0x03030303u) << 4));
-                uint32_t w1 = qsc_sub32_4(((ql0.y >> nib_sh) & 0x0F0F0F0Fu) | (((qh0.y >> qh_sh) & 0x03030303u) << 4));
-                uint32_t w2 = qsc_sub32_4(((ql0.z >> nib_sh) & 0x0F0F0F0Fu) | (((qh0.z >> qh_sh) & 0x03030303u) << 4));
-                uint32_t w3 = qsc_sub32_4(((ql0.w >> nib_sh) & 0x0F0F0F0Fu) | (((qh0.w >> qh_sh) & 0x03030303u) << 4));
-                int id0[M];
+                if (valid) {
+                    int half128 = ib32 >> 2;
+                    int q_grp = ib32 & 3;
+                    const uint8_t* pp = rp + (int64_t)blk * 18;
+                    const uint8_t* bc = rc + (int64_t)blk * 192;
+                    const uint8_t* qlp = bc + half128 * 64 + (q_grp & 1) * 32;
+                    const uint8_t* qhp = bc + 128 + half128 * 32;
+                    float d = qsc_f16_ua(pp + 16) * tsc;
+                    float d0 = d * (float)(int8_t)__ldg(pp + half128 * 8 + q_grp * 2 + 0);
+                    float d1 = d * (float)(int8_t)__ldg(pp + half128 * 8 + q_grp * 2 + 1);
+                    int nib_sh = (q_grp >> 1) * 4;
+                    int qh_sh = q_grp * 2;
+                    uint4 ql0 = qsc_ldcs_l2_256_u4((const uint4*)(qlp + 0));
+                    uint4 qh0 = qsc_ldcs_l2_256_u4((const uint4*)(qhp + 0));
+                    uint32_t w0 = qsc_sub32_4(((ql0.x >> nib_sh) & 0x0F0F0F0Fu) | (((qh0.x >> qh_sh) & 0x03030303u) << 4));
+                    uint32_t w1 = qsc_sub32_4(((ql0.y >> nib_sh) & 0x0F0F0F0Fu) | (((qh0.y >> qh_sh) & 0x03030303u) << 4));
+                    uint32_t w2 = qsc_sub32_4(((ql0.z >> nib_sh) & 0x0F0F0F0Fu) | (((qh0.z >> qh_sh) & 0x03030303u) << 4));
+                    uint32_t w3 = qsc_sub32_4(((ql0.w >> nib_sh) & 0x0F0F0F0Fu) | (((qh0.w >> qh_sh) & 0x03030303u) << 4));
+                    int id0[M];
 #pragma unroll
-                for (int p = 0; p < M; ++p) {
-                    id0[p] = __dp4a((int)w0, xlo_m[p].x, __dp4a((int)w1, xlo_m[p].y, __dp4a((int)w2, xlo_m[p].z, __dp4a((int)w3, xlo_m[p].w, 0))));
-                }
-                uint4 ql1 = qsc_ldcs_l2_256_u4((const uint4*)(qlp + 16));
-                uint4 qh1 = qsc_ldcs_l2_256_u4((const uint4*)(qhp + 16));
-                w0 = qsc_sub32_4(((ql1.x >> nib_sh) & 0x0F0F0F0Fu) | (((qh1.x >> qh_sh) & 0x03030303u) << 4));
-                w1 = qsc_sub32_4(((ql1.y >> nib_sh) & 0x0F0F0F0Fu) | (((qh1.y >> qh_sh) & 0x03030303u) << 4));
-                w2 = qsc_sub32_4(((ql1.z >> nib_sh) & 0x0F0F0F0Fu) | (((qh1.z >> qh_sh) & 0x03030303u) << 4));
-                w3 = qsc_sub32_4(((ql1.w >> nib_sh) & 0x0F0F0F0Fu) | (((qh1.w >> qh_sh) & 0x03030303u) << 4));
+                    for (int p = 0; p < M; ++p) {
+                        id0[p] = __dp4a((int)w0, xlo_m[p].x, __dp4a((int)w1, xlo_m[p].y, __dp4a((int)w2, xlo_m[p].z, __dp4a((int)w3, xlo_m[p].w, 0))));
+                    }
+                    uint4 ql1 = qsc_ldcs_l2_256_u4((const uint4*)(qlp + 16));
+                    uint4 qh1 = qsc_ldcs_l2_256_u4((const uint4*)(qhp + 16));
+                    w0 = qsc_sub32_4(((ql1.x >> nib_sh) & 0x0F0F0F0Fu) | (((qh1.x >> qh_sh) & 0x03030303u) << 4));
+                    w1 = qsc_sub32_4(((ql1.y >> nib_sh) & 0x0F0F0F0Fu) | (((qh1.y >> qh_sh) & 0x03030303u) << 4));
+                    w2 = qsc_sub32_4(((ql1.z >> nib_sh) & 0x0F0F0F0Fu) | (((qh1.z >> qh_sh) & 0x03030303u) << 4));
+                    w3 = qsc_sub32_4(((ql1.w >> nib_sh) & 0x0F0F0F0Fu) | (((qh1.w >> qh_sh) & 0x03030303u) << 4));
 #pragma unroll
-                for (int p = 0; p < M; ++p) {
-                    int id1 = __dp4a((int)w0, xhi_m[p].x, __dp4a((int)w1, xhi_m[p].y, __dp4a((int)w2, xhi_m[p].z, __dp4a((int)w3, xhi_m[p].w, 0))));
-                    acc[p] = fmaf(dx_m[p], fmaf(d0, (float)id0[p], d1 * (float)id1), acc[p]);
+                    for (int p = 0; p < M; ++p) {
+                        int id1 = __dp4a((int)w0, xhi_m[p].x, __dp4a((int)w1, xhi_m[p].y, __dp4a((int)w2, xhi_m[p].z, __dp4a((int)w3, xhi_m[p].w, 0))));
+                        acc[p] = fmaf(dx_m[p], fmaf(d0, (float)id0[p], d1 * (float)id1), acc[p]);
+                    }
                 }
             }
         };
@@ -1961,6 +1971,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w13_q5k_m1(const __
     const uint8_t* exp_p = a.w13_params + (int64_t)exp_id * exp_rows * rp_stride;
 
     int n_b32 = a.hidden >> 5;
+    int n_b32_round = (n_b32 + 31) & ~31;
     const int32_t* xq4 = (const int32_t*)a.x_q8;
     int src_lane = lane & ~7;
 
@@ -1974,44 +1985,47 @@ extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w13_q5k_m1(const __
         const uint8_t* rc = exp_c + (int64_t)(is_up * a.inter + ch) * rc_stride;
         const uint8_t* rp = exp_p + (int64_t)(is_up * a.inter + ch) * rp_stride;
         float acc = 0.f;
-        for (int b32 = lane; b32 < n_b32; b32 += 32) {
+        for (int b32 = lane; b32 < n_b32_round; b32 += 32) {
             int blk = b32 >> 3;
             int ib32 = b32 & 7;
             int s0 = b32 * 2;
-            uint4 hdr = (ib32 == 0) ? __ldg((const uint4*)(rp + (int64_t)blk * 16)) : make_uint4(0u, 0u, 0u, 0u);
+            bool valid = (b32 < n_b32);
+            uint4 hdr = (valid && ib32 == 0) ? __ldg((const uint4*)(rp + (int64_t)blk * 16)) : make_uint4(0u, 0u, 0u, 0u);
             hdr.x = __shfl_sync(0xffffffffu, hdr.x, src_lane);
             hdr.y = __shfl_sync(0xffffffffu, hdr.y, src_lane);
             hdr.z = __shfl_sync(0xffffffffu, hdr.z, src_lane);
             hdr.w = __shfl_sync(0xffffffffu, hdr.w, src_lane);
-            float d = __half2float(__ushort_as_half((uint16_t)(hdr.x & 0xFFFFu)));
-            float mn = __half2float(__ushort_as_half((uint16_t)(hdr.x >> 16)));
-            uint8_t sc6, mn6;
-            qsc_scale_min_k4_u4(ib32, hdr, sc6, mn6);
-            float dl = d * (float)sc6 * exp_sc;
-            float ml = mn * (float)mn6 * exp_sc;
+            if (valid) {
+                float d = __half2float(__ushort_as_half((uint16_t)(hdr.x & 0xFFFFu)));
+                float mn = __half2float(__ushort_as_half((uint16_t)(hdr.x >> 16)));
+                uint8_t sc6, mn6;
+                qsc_scale_min_k4_u4(ib32, hdr, sc6, mn6);
+                float dl = d * (float)sc6 * exp_sc;
+                float ml = mn * (float)mn6 * exp_sc;
 
-            const uint8_t* bc = rc + (int64_t)blk * 160;
-            const uint8_t* qlp = bc + 32 + (ib32 >> 1) * 32;
-            int sh = (ib32 & 1) * 4;
-            uint4 qh0 = __ldg((const uint4*)(bc + 0));
-            uint4 ql0 = __ldg((const uint4*)(qlp + 0));
-            uint32_t w0 = ((ql0.x >> sh) & 0x0F0F0F0Fu) | (((qh0.x >> ib32) & 0x01010101u) << 4);
-            uint32_t w1 = ((ql0.y >> sh) & 0x0F0F0F0Fu) | (((qh0.y >> ib32) & 0x01010101u) << 4);
-            uint32_t w2 = ((ql0.z >> sh) & 0x0F0F0F0Fu) | (((qh0.z >> ib32) & 0x01010101u) << 4);
-            uint32_t w3 = ((ql0.w >> sh) & 0x0F0F0F0Fu) | (((qh0.w >> ib32) & 0x01010101u) << 4);
-            int4 xv = __ldg((const int4*)(xq4 + s0 * 4));
-            int id = __dp4a((int)w0, xv.x, __dp4a((int)w1, xv.y, __dp4a((int)w2, xv.z, __dp4a((int)w3, xv.w, 0))));
-            uint4 qh1 = __ldg((const uint4*)(bc + 16));
-            uint4 ql1 = __ldg((const uint4*)(qlp + 16));
-            w0 = ((ql1.x >> sh) & 0x0F0F0F0Fu) | (((qh1.x >> ib32) & 0x01010101u) << 4);
-            w1 = ((ql1.y >> sh) & 0x0F0F0F0Fu) | (((qh1.y >> ib32) & 0x01010101u) << 4);
-            w2 = ((ql1.z >> sh) & 0x0F0F0F0Fu) | (((qh1.z >> ib32) & 0x01010101u) << 4);
-            w3 = ((ql1.w >> sh) & 0x0F0F0F0Fu) | (((qh1.w >> ib32) & 0x01010101u) << 4);
-            xv = __ldg((const int4*)(xq4 + s0 * 4 + 4));
-            id = __dp4a((int)w0, xv.x, __dp4a((int)w1, xv.y, __dp4a((int)w2, xv.z, __dp4a((int)w3, xv.w, id))));
-            float2 ds0 = __ldg(a.x_ds + s0);
-            float2 ds1 = __ldg(a.x_ds + s0 + 1);
-            acc += (dl * ds0.x) * (float)id - ml * (ds0.y + ds1.y);
+                const uint8_t* bc = rc + (int64_t)blk * 160;
+                const uint8_t* qlp = bc + 32 + (ib32 >> 1) * 32;
+                int sh = (ib32 & 1) * 4;
+                uint4 qh0 = __ldg((const uint4*)(bc + 0));
+                uint4 ql0 = __ldg((const uint4*)(qlp + 0));
+                uint32_t w0 = ((ql0.x >> sh) & 0x0F0F0F0Fu) | (((qh0.x >> ib32) & 0x01010101u) << 4);
+                uint32_t w1 = ((ql0.y >> sh) & 0x0F0F0F0Fu) | (((qh0.y >> ib32) & 0x01010101u) << 4);
+                uint32_t w2 = ((ql0.z >> sh) & 0x0F0F0F0Fu) | (((qh0.z >> ib32) & 0x01010101u) << 4);
+                uint32_t w3 = ((ql0.w >> sh) & 0x0F0F0F0Fu) | (((qh0.w >> ib32) & 0x01010101u) << 4);
+                int4 xv = __ldg((const int4*)(xq4 + s0 * 4));
+                int id = __dp4a((int)w0, xv.x, __dp4a((int)w1, xv.y, __dp4a((int)w2, xv.z, __dp4a((int)w3, xv.w, 0))));
+                uint4 qh1 = __ldg((const uint4*)(bc + 16));
+                uint4 ql1 = __ldg((const uint4*)(qlp + 16));
+                w0 = ((ql1.x >> sh) & 0x0F0F0F0Fu) | (((qh1.x >> ib32) & 0x01010101u) << 4);
+                w1 = ((ql1.y >> sh) & 0x0F0F0F0Fu) | (((qh1.y >> ib32) & 0x01010101u) << 4);
+                w2 = ((ql1.z >> sh) & 0x0F0F0F0Fu) | (((qh1.z >> ib32) & 0x01010101u) << 4);
+                w3 = ((ql1.w >> sh) & 0x0F0F0F0Fu) | (((qh1.w >> ib32) & 0x01010101u) << 4);
+                xv = __ldg((const int4*)(xq4 + s0 * 4 + 4));
+                id = __dp4a((int)w0, xv.x, __dp4a((int)w1, xv.y, __dp4a((int)w2, xv.z, __dp4a((int)w3, xv.w, id))));
+                float2 ds0 = __ldg(a.x_ds + s0);
+                float2 ds1 = __ldg(a.x_ds + s0 + 1);
+                acc += (dl * ds0.x) * (float)id - ml * (ds0.y + ds1.y);
+            }
         }
         float val = lf_warp_sum(acc);
         if (lane == 0) {
@@ -2641,6 +2655,7 @@ LF_DEV void qsc_moe_w13_iq4xs_o1_16_impl(const QscMoeArgs& a) {
     const uint8_t* exp_p = a.w13_params + (int64_t)exp_id * exp_rows * rp_stride;
 
     int n_b32 = a.hidden >> 5;
+    int n_b32_round = (n_b32 + 31) & ~31;
     int n_sub16 = a.hidden >> 4;
     int k4 = a.hidden >> 2;
     const int32_t* xq4_all = (const int32_t*)a.x_q8;
@@ -2666,48 +2681,51 @@ LF_DEV void qsc_moe_w13_iq4xs_o1_16_impl(const QscMoeArgs& a) {
             const uint8_t* rc1 = exp_c + (int64_t)(is_up * a.inter + ch1) * rc_stride;
             const uint8_t* rp1 = exp_p + (int64_t)(is_up * a.inter + ch1) * rp_stride;
             float acc0 = 0.f, acc1 = 0.f;
-            for (int b32 = lane; b32 < n_b32; b32 += 32) {
+            for (int b32 = lane; b32 < n_b32_round; b32 += 32) {
                 int blk = b32 >> 3;
                 int ib = b32 & 7;
-                uint2 p0 = (ib == 0) ? __ldg((const uint2*)(rp0 + (int64_t)blk * 8)) : make_uint2(0u, 0u);
-                uint2 p1 = (ib == 0) ? __ldg((const uint2*)(rp1 + (int64_t)blk * 8)) : make_uint2(0u, 0u);
+                bool valid = (b32 < n_b32);
+                uint2 p0 = (valid && ib == 0) ? __ldg((const uint2*)(rp0 + (int64_t)blk * 8)) : make_uint2(0u, 0u);
+                uint2 p1 = (valid && ib == 0) ? __ldg((const uint2*)(rp1 + (int64_t)blk * 8)) : make_uint2(0u, 0u);
                 p0.x = __shfl_sync(0xffffffffu, p0.x, src_lane);
                 p0.y = __shfl_sync(0xffffffffu, p0.y, src_lane);
                 p1.x = __shfl_sync(0xffffffffu, p1.x, src_lane);
                 p1.y = __shfl_sync(0xffffffffu, p1.y, src_lane);
 
-                int4 xlo = __ldg((const int4*)(xq4_tok + b32 * 8));
-                int4 xhi = __ldg((const int4*)(xq4_tok + b32 * 8 + 4));
-                float dx = __ldg(xds_tok + b32 * 2).x;
-                int64_t coff = (int64_t)blk * 128 + ib * 16;
-                uint4 raw0 = SWAP_GRID ? qsc_ldcs_l2_256_u4((const uint4*)(rc0 + coff)) : __ldg((const uint4*)(rc0 + coff));
-                uint4 raw1 = SWAP_GRID ? qsc_ldcs_l2_256_u4((const uint4*)(rc1 + coff)) : __ldg((const uint4*)(rc1 + coff));
+                if (valid) {
+                    int4 xlo = __ldg((const int4*)(xq4_tok + b32 * 8));
+                    int4 xhi = __ldg((const int4*)(xq4_tok + b32 * 8 + 4));
+                    float dx = __ldg(xds_tok + b32 * 2).x;
+                    int64_t coff = (int64_t)blk * 128 + ib * 16;
+                    uint4 raw0 = SWAP_GRID ? qsc_ldcs_l2_256_u4((const uint4*)(rc0 + coff)) : __ldg((const uint4*)(rc0 + coff));
+                    uint4 raw1 = SWAP_GRID ? qsc_ldcs_l2_256_u4((const uint4*)(rc1 + coff)) : __ldg((const uint4*)(rc1 + coff));
 
-                float d0 = __half2float(__ushort_as_half((uint16_t)(p0.x & 0xFFFFu)));
-                uint32_t ls0 = ((p0.y >> (4 * ib)) & 0xFu) | ((((p0.x >> 16) >> (2 * ib)) & 3u) << 4);
-                float dl0 = d0 * ((float)ls0 - 32.f) * exp_sc;
-                int id0 = __dp4a((int)qsc_iq4nl_4(raw0.x & 0x0F0F0F0Fu), xlo.x,
-                          __dp4a((int)qsc_iq4nl_4(raw0.y & 0x0F0F0F0Fu), xlo.y,
-                          __dp4a((int)qsc_iq4nl_4(raw0.z & 0x0F0F0F0Fu), xlo.z,
-                          __dp4a((int)qsc_iq4nl_4(raw0.w & 0x0F0F0F0Fu), xlo.w, 0))));
-                id0 = __dp4a((int)qsc_iq4nl_4((raw0.x >> 4) & 0x0F0F0F0Fu), xhi.x,
-                      __dp4a((int)qsc_iq4nl_4((raw0.y >> 4) & 0x0F0F0F0Fu), xhi.y,
-                      __dp4a((int)qsc_iq4nl_4((raw0.z >> 4) & 0x0F0F0F0Fu), xhi.z,
-                      __dp4a((int)qsc_iq4nl_4((raw0.w >> 4) & 0x0F0F0F0Fu), xhi.w, id0))));
-                acc0 = fmaf(dl0 * dx, (float)id0, acc0);
+                    float d0 = __half2float(__ushort_as_half((uint16_t)(p0.x & 0xFFFFu)));
+                    uint32_t ls0 = ((p0.y >> (4 * ib)) & 0xFu) | ((((p0.x >> 16) >> (2 * ib)) & 3u) << 4);
+                    float dl0 = d0 * ((float)ls0 - 32.f) * exp_sc;
+                    int id0 = __dp4a((int)qsc_iq4nl_4(raw0.x & 0x0F0F0F0Fu), xlo.x,
+                              __dp4a((int)qsc_iq4nl_4(raw0.y & 0x0F0F0F0Fu), xlo.y,
+                              __dp4a((int)qsc_iq4nl_4(raw0.z & 0x0F0F0F0Fu), xlo.z,
+                              __dp4a((int)qsc_iq4nl_4(raw0.w & 0x0F0F0F0Fu), xlo.w, 0))));
+                    id0 = __dp4a((int)qsc_iq4nl_4((raw0.x >> 4) & 0x0F0F0F0Fu), xhi.x,
+                          __dp4a((int)qsc_iq4nl_4((raw0.y >> 4) & 0x0F0F0F0Fu), xhi.y,
+                          __dp4a((int)qsc_iq4nl_4((raw0.z >> 4) & 0x0F0F0F0Fu), xhi.z,
+                          __dp4a((int)qsc_iq4nl_4((raw0.w >> 4) & 0x0F0F0F0Fu), xhi.w, id0))));
+                    acc0 = fmaf(dl0 * dx, (float)id0, acc0);
 
-                float d1 = __half2float(__ushort_as_half((uint16_t)(p1.x & 0xFFFFu)));
-                uint32_t ls1 = ((p1.y >> (4 * ib)) & 0xFu) | ((((p1.x >> 16) >> (2 * ib)) & 3u) << 4);
-                float dl1 = d1 * ((float)ls1 - 32.f) * exp_sc;
-                int id1 = __dp4a((int)qsc_iq4nl_4(raw1.x & 0x0F0F0F0Fu), xlo.x,
-                          __dp4a((int)qsc_iq4nl_4(raw1.y & 0x0F0F0F0Fu), xlo.y,
-                          __dp4a((int)qsc_iq4nl_4(raw1.z & 0x0F0F0F0Fu), xlo.z,
-                          __dp4a((int)qsc_iq4nl_4(raw1.w & 0x0F0F0F0Fu), xlo.w, 0))));
-                id1 = __dp4a((int)qsc_iq4nl_4((raw1.x >> 4) & 0x0F0F0F0Fu), xhi.x,
-                      __dp4a((int)qsc_iq4nl_4((raw1.y >> 4) & 0x0F0F0F0Fu), xhi.y,
-                      __dp4a((int)qsc_iq4nl_4((raw1.z >> 4) & 0x0F0F0F0Fu), xhi.z,
-                      __dp4a((int)qsc_iq4nl_4((raw1.w >> 4) & 0x0F0F0F0Fu), xhi.w, id1))));
-                acc1 = fmaf(dl1 * dx, (float)id1, acc1);
+                    float d1 = __half2float(__ushort_as_half((uint16_t)(p1.x & 0xFFFFu)));
+                    uint32_t ls1 = ((p1.y >> (4 * ib)) & 0xFu) | ((((p1.x >> 16) >> (2 * ib)) & 3u) << 4);
+                    float dl1 = d1 * ((float)ls1 - 32.f) * exp_sc;
+                    int id1 = __dp4a((int)qsc_iq4nl_4(raw1.x & 0x0F0F0F0Fu), xlo.x,
+                              __dp4a((int)qsc_iq4nl_4(raw1.y & 0x0F0F0F0Fu), xlo.y,
+                              __dp4a((int)qsc_iq4nl_4(raw1.z & 0x0F0F0F0Fu), xlo.z,
+                              __dp4a((int)qsc_iq4nl_4(raw1.w & 0x0F0F0F0Fu), xlo.w, 0))));
+                    id1 = __dp4a((int)qsc_iq4nl_4((raw1.x >> 4) & 0x0F0F0F0Fu), xhi.x,
+                          __dp4a((int)qsc_iq4nl_4((raw1.y >> 4) & 0x0F0F0F0Fu), xhi.y,
+                          __dp4a((int)qsc_iq4nl_4((raw1.z >> 4) & 0x0F0F0F0Fu), xhi.z,
+                          __dp4a((int)qsc_iq4nl_4((raw1.w >> 4) & 0x0F0F0F0Fu), xhi.w, id1))));
+                    acc1 = fmaf(dl1 * dx, (float)id1, acc1);
+                }
             }
             float val0 = lf_warp_sum(acc0);
             float val1 = lf_warp_sum(acc1);
@@ -2758,33 +2776,36 @@ LF_DEV void qsc_moe_w13_iq4xs_o1_16_impl(const QscMoeArgs& a) {
             const uint8_t* rp = exp_p + (int64_t)(is_up * a.inter + ch) * rp_stride;
             float acc[4] = {0.f, 0.f, 0.f, 0.f};
             int src_lane = lane & ~7;
-            for (int b32 = lane; b32 < n_b32; b32 += 32) {
+            for (int b32 = lane; b32 < n_b32_round; b32 += 32) {
                 int blk = b32 >> 3;
                 int ib = b32 & 7;
-                uint2 pm = (ib == 0) ? __ldcs((const uint2*)(rp + (int64_t)blk * 8)) : make_uint2(0u, 0u);
+                bool valid = (b32 < n_b32);
+                uint2 pm = (valid && ib == 0) ? __ldcs((const uint2*)(rp + (int64_t)blk * 8)) : make_uint2(0u, 0u);
                 pm.x = __shfl_sync(0xffffffffu, pm.x, src_lane);
                 pm.y = __shfl_sync(0xffffffffu, pm.y, src_lane);
-                uint4 raw = SWAP_GRID
-                    ? qsc_ldcs_l2_256_u4((const uint4*)(rc + (int64_t)blk * 128 + ib * 16))
-                    : __ldcs((const uint4*)(rc + (int64_t)blk * 128 + ib * 16));
-                float d0 = __half2float(__ushort_as_half((uint16_t)(pm.x & 0xFFFFu)));
-                uint32_t ls0 = ((pm.y >> (4 * ib)) & 0xFu) | ((((pm.x >> 16) >> (2 * ib)) & 3u) << 4);
-                float dl = d0 * ((float)ls0 - 32.f) * exp_sc;
-                uint32_t wl0 = qsc_iq4nl_4(raw.x & 0x0F0F0F0Fu), wl1 = qsc_iq4nl_4(raw.y & 0x0F0F0F0Fu);
-                uint32_t wl2 = qsc_iq4nl_4(raw.z & 0x0F0F0F0Fu), wl3 = qsc_iq4nl_4(raw.w & 0x0F0F0F0Fu);
-                uint32_t wh0 = qsc_iq4nl_4((raw.x >> 4) & 0x0F0F0F0Fu), wh1 = qsc_iq4nl_4((raw.y >> 4) & 0x0F0F0F0Fu);
-                uint32_t wh2 = qsc_iq4nl_4((raw.z >> 4) & 0x0F0F0F0Fu), wh3 = qsc_iq4nl_4((raw.w >> 4) & 0x0F0F0F0Fu);
+                if (valid) {
+                    uint4 raw = SWAP_GRID
+                        ? qsc_ldcs_l2_256_u4((const uint4*)(rc + (int64_t)blk * 128 + ib * 16))
+                        : __ldcs((const uint4*)(rc + (int64_t)blk * 128 + ib * 16));
+                    float d0 = __half2float(__ushort_as_half((uint16_t)(pm.x & 0xFFFFu)));
+                    uint32_t ls0 = ((pm.y >> (4 * ib)) & 0xFu) | ((((pm.x >> 16) >> (2 * ib)) & 3u) << 4);
+                    float dl = d0 * ((float)ls0 - 32.f) * exp_sc;
+                    uint32_t wl0 = qsc_iq4nl_4(raw.x & 0x0F0F0F0Fu), wl1 = qsc_iq4nl_4(raw.y & 0x0F0F0F0Fu);
+                    uint32_t wl2 = qsc_iq4nl_4(raw.z & 0x0F0F0F0Fu), wl3 = qsc_iq4nl_4(raw.w & 0x0F0F0F0Fu);
+                    uint32_t wh0 = qsc_iq4nl_4((raw.x >> 4) & 0x0F0F0F0Fu), wh1 = qsc_iq4nl_4((raw.y >> 4) & 0x0F0F0F0Fu);
+                    uint32_t wh2 = qsc_iq4nl_4((raw.z >> 4) & 0x0F0F0F0Fu), wh3 = qsc_iq4nl_4((raw.w >> 4) & 0x0F0F0F0Fu);
 #pragma unroll
-                for (int p = 0; p < 4; ++p) {
-                    if (p < n_p) {
-                        int tk = s_toks[p];
-                        const int32_t* xp = xq4_all + (int64_t)tk * k4 + b32 * 8;
-                        int4 xlo = __ldg((const int4*)xp);
-                        int4 xhi = __ldg((const int4*)(xp + 4));
-                        float dx = __ldg(a.x_ds + (int64_t)tk * n_sub16 + b32 * 2).x;
-                        int id = __dp4a((int)wl0, xlo.x, __dp4a((int)wl1, xlo.y, __dp4a((int)wl2, xlo.z, __dp4a((int)wl3, xlo.w, 0))));
-                        id = __dp4a((int)wh0, xhi.x, __dp4a((int)wh1, xhi.y, __dp4a((int)wh2, xhi.z, __dp4a((int)wh3, xhi.w, id))));
-                        acc[p] = fmaf(dl * dx, (float)id, acc[p]);
+                    for (int p = 0; p < 4; ++p) {
+                        if (p < n_p) {
+                            int tk = s_toks[p];
+                            const int32_t* xp = xq4_all + (int64_t)tk * k4 + b32 * 8;
+                            int4 xlo = __ldg((const int4*)xp);
+                            int4 xhi = __ldg((const int4*)(xp + 4));
+                            float dx = __ldg(a.x_ds + (int64_t)tk * n_sub16 + b32 * 2).x;
+                            int id = __dp4a((int)wl0, xlo.x, __dp4a((int)wl1, xlo.y, __dp4a((int)wl2, xlo.z, __dp4a((int)wl3, xlo.w, 0))));
+                            id = __dp4a((int)wh0, xhi.x, __dp4a((int)wh1, xhi.y, __dp4a((int)wh2, xhi.z, __dp4a((int)wh3, xhi.w, id))));
+                            acc[p] = fmaf(dl * dx, (float)id, acc[p]);
+                        }
                     }
                 }
             }
@@ -2832,13 +2853,16 @@ template <int FMT, bool L2_PF = false>
 LF_DEV void qsc_unpack_b32_dp4a(
     const uint8_t* rc, const uint8_t* rp, int b32, float tsc,
     uint32_t (&w8)[8], float& dl0, float& dl1, float& ml,
-    const uint32_t* s_grid = nullptr
+    const uint32_t* s_grid = nullptr,
+    bool active = true
 ) {
     ml = 0.f;
     if constexpr (FMT == QSC_FMT_IQ3S) {
-        if (s_grid) qsc_iq3s_sub32_smem<L2_PF>(rc, rp, b32, tsc, s_grid, w8, dl0);
-        else        qsc_iq3s_sub32_shfl<L2_PF>(rc, rp, b32, tsc, w8, dl0);
+        if (s_grid) qsc_iq3s_sub32_smem<L2_PF>(rc, rp, b32, tsc, s_grid, w8, dl0, active);
+        else        qsc_iq3s_sub32_shfl<L2_PF>(rc, rp, b32, tsc, w8, dl0, active);
         dl1 = dl0;
+    } else if (!active) {
+        return;
     } else if constexpr (FMT == QSC_FMT_IQ3XXS) {
         qsc_iq3xxs_sub32(rc, rp, b32, tsc, w8, dl0);
         dl1 = dl0;
@@ -2954,6 +2978,7 @@ LF_DEV void qsc_moe_w13_o1_16_spec_impl(const QscMoeArgs& a) {
     const uint8_t* exp_p = a.w13_params + (int64_t)exp_id * exp_rows * rp_stride;
 
     int n_b32 = a.hidden >> 5;
+    int n_b32_round = (n_b32 + 31) & ~31;
     int n_sub16 = a.hidden >> 4;
     int k4 = a.hidden >> 2;
     const int32_t* xq4_all = (const int32_t*)a.x_q8;
@@ -2977,37 +3002,44 @@ LF_DEV void qsc_moe_w13_o1_16_spec_impl(const QscMoeArgs& a) {
             const uint8_t* rc1 = exp_c + (int64_t)(is_up * a.inter + ch1) * rc_stride;
             const uint8_t* rp1 = exp_p + (int64_t)(is_up * a.inter + ch1) * rp_stride;
             float acc0 = 0.f, acc1 = 0.f;
-            for (int b32 = lane; b32 < n_b32; b32 += 32) {
-                int4 xlo = __ldg((const int4*)(xq4_tok + b32 * 8));
-                int4 xhi = __ldg((const int4*)(xq4_tok + b32 * 8 + 4));
-                float2 ds0 = __ldg(xds_tok + b32 * 2);
+            for (int b32 = lane; b32 < n_b32_round; b32 += 32) {
+                bool valid = (b32 < n_b32);
+                int4 xlo, xhi;
+                float2 ds0;
                 float sx = 0.f;
-                if constexpr (HAS_MIN) sx = ds0.y + __ldg(xds_tok + b32 * 2 + 1).y;
                 uint32_t w8[8];
                 float dl0, dl1, ml;
 
-                qsc_unpack_b32_dp4a<FMT, SWAP_GRID>(rc0, rp0, b32, exp_sc, w8, dl0, dl1, ml, (FMT == QSC_FMT_IQ3S) ? s_grid : nullptr);
-                if constexpr (DUAL_SCALE) {
-                    int id0 = __dp4a((int)w8[0], xlo.x, __dp4a((int)w8[1], xlo.y, __dp4a((int)w8[2], xlo.z, __dp4a((int)w8[3], xlo.w, 0))));
-                    int id1 = __dp4a((int)w8[4], xhi.x, __dp4a((int)w8[5], xhi.y, __dp4a((int)w8[6], xhi.z, __dp4a((int)w8[7], xhi.w, 0))));
-                    acc0 = fmaf(ds0.x, fmaf(dl0, (float)id0, dl1 * (float)id1), acc0);
-                } else {
-                    int id = __dp4a((int)w8[0], xlo.x, __dp4a((int)w8[1], xlo.y, __dp4a((int)w8[2], xlo.z, __dp4a((int)w8[3], xlo.w, 0))));
-                    id     = __dp4a((int)w8[4], xhi.x, __dp4a((int)w8[5], xhi.y, __dp4a((int)w8[6], xhi.z, __dp4a((int)w8[7], xhi.w, id))));
-                    acc0 = fmaf(dl0 * ds0.x, (float)id, acc0);
-                    if constexpr (HAS_MIN) acc0 = fmaf(-ml, sx, acc0);
+                qsc_unpack_b32_dp4a<FMT, SWAP_GRID>(rc0, rp0, b32, exp_sc, w8, dl0, dl1, ml, (FMT == QSC_FMT_IQ3S) ? s_grid : nullptr, valid);
+                if (valid) {
+                    xlo = __ldg((const int4*)(xq4_tok + b32 * 8));
+                    xhi = __ldg((const int4*)(xq4_tok + b32 * 8 + 4));
+                    ds0 = __ldg(xds_tok + b32 * 2);
+                    if constexpr (HAS_MIN) sx = ds0.y + __ldg(xds_tok + b32 * 2 + 1).y;
+                    if constexpr (DUAL_SCALE) {
+                        int id0 = __dp4a((int)w8[0], xlo.x, __dp4a((int)w8[1], xlo.y, __dp4a((int)w8[2], xlo.z, __dp4a((int)w8[3], xlo.w, 0))));
+                        int id1 = __dp4a((int)w8[4], xhi.x, __dp4a((int)w8[5], xhi.y, __dp4a((int)w8[6], xhi.z, __dp4a((int)w8[7], xhi.w, 0))));
+                        acc0 = fmaf(ds0.x, fmaf(dl0, (float)id0, dl1 * (float)id1), acc0);
+                    } else {
+                        int id = __dp4a((int)w8[0], xlo.x, __dp4a((int)w8[1], xlo.y, __dp4a((int)w8[2], xlo.z, __dp4a((int)w8[3], xlo.w, 0))));
+                        id     = __dp4a((int)w8[4], xhi.x, __dp4a((int)w8[5], xhi.y, __dp4a((int)w8[6], xhi.z, __dp4a((int)w8[7], xhi.w, id))));
+                        acc0 = fmaf(dl0 * ds0.x, (float)id, acc0);
+                        if constexpr (HAS_MIN) acc0 = fmaf(-ml, sx, acc0);
+                    }
                 }
 
-                qsc_unpack_b32_dp4a<FMT, SWAP_GRID>(rc1, rp1, b32, exp_sc, w8, dl0, dl1, ml, (FMT == QSC_FMT_IQ3S) ? s_grid : nullptr);
-                if constexpr (DUAL_SCALE) {
-                    int id0 = __dp4a((int)w8[0], xlo.x, __dp4a((int)w8[1], xlo.y, __dp4a((int)w8[2], xlo.z, __dp4a((int)w8[3], xlo.w, 0))));
-                    int id1 = __dp4a((int)w8[4], xhi.x, __dp4a((int)w8[5], xhi.y, __dp4a((int)w8[6], xhi.z, __dp4a((int)w8[7], xhi.w, 0))));
-                    acc1 = fmaf(ds0.x, fmaf(dl0, (float)id0, dl1 * (float)id1), acc1);
-                } else {
-                    int id = __dp4a((int)w8[0], xlo.x, __dp4a((int)w8[1], xlo.y, __dp4a((int)w8[2], xlo.z, __dp4a((int)w8[3], xlo.w, 0))));
-                    id     = __dp4a((int)w8[4], xhi.x, __dp4a((int)w8[5], xhi.y, __dp4a((int)w8[6], xhi.z, __dp4a((int)w8[7], xhi.w, id))));
-                    acc1 = fmaf(dl0 * ds0.x, (float)id, acc1);
-                    if constexpr (HAS_MIN) acc1 = fmaf(-ml, sx, acc1);
+                qsc_unpack_b32_dp4a<FMT, SWAP_GRID>(rc1, rp1, b32, exp_sc, w8, dl0, dl1, ml, (FMT == QSC_FMT_IQ3S) ? s_grid : nullptr, valid);
+                if (valid) {
+                    if constexpr (DUAL_SCALE) {
+                        int id0 = __dp4a((int)w8[0], xlo.x, __dp4a((int)w8[1], xlo.y, __dp4a((int)w8[2], xlo.z, __dp4a((int)w8[3], xlo.w, 0))));
+                        int id1 = __dp4a((int)w8[4], xhi.x, __dp4a((int)w8[5], xhi.y, __dp4a((int)w8[6], xhi.z, __dp4a((int)w8[7], xhi.w, 0))));
+                        acc1 = fmaf(ds0.x, fmaf(dl0, (float)id0, dl1 * (float)id1), acc1);
+                    } else {
+                        int id = __dp4a((int)w8[0], xlo.x, __dp4a((int)w8[1], xlo.y, __dp4a((int)w8[2], xlo.z, __dp4a((int)w8[3], xlo.w, 0))));
+                        id     = __dp4a((int)w8[4], xhi.x, __dp4a((int)w8[5], xhi.y, __dp4a((int)w8[6], xhi.z, __dp4a((int)w8[7], xhi.w, id))));
+                        acc1 = fmaf(dl0 * ds0.x, (float)id, acc1);
+                        if constexpr (HAS_MIN) acc1 = fmaf(-ml, sx, acc1);
+                    }
                 }
             }
             float val0 = lf_warp_sum(acc0);
@@ -3058,29 +3090,32 @@ LF_DEV void qsc_moe_w13_o1_16_spec_impl(const QscMoeArgs& a) {
             const uint8_t* rc = exp_c + (int64_t)(is_up * a.inter + ch) * rc_stride;
             const uint8_t* rp = exp_p + (int64_t)(is_up * a.inter + ch) * rp_stride;
             float acc[4] = {0.f, 0.f, 0.f, 0.f};
-            for (int b32 = lane; b32 < n_b32; b32 += 32) {
+            for (int b32 = lane; b32 < n_b32_round; b32 += 32) {
+                bool valid = (b32 < n_b32);
                 uint32_t w8[8];
                 float dl0, dl1, ml;
-                qsc_unpack_b32_dp4a<FMT, SWAP_GRID>(rc, rp, b32, exp_sc, w8, dl0, dl1, ml, (FMT == QSC_FMT_IQ3S) ? s_grid : nullptr);
+                qsc_unpack_b32_dp4a<FMT, SWAP_GRID>(rc, rp, b32, exp_sc, w8, dl0, dl1, ml, (FMT == QSC_FMT_IQ3S) ? s_grid : nullptr, valid);
+                if (valid) {
 #pragma unroll
-                for (int p = 0; p < 4; ++p) {
-                    if (p < n_p) {
-                        int tk = s_toks[p];
-                        const int32_t* xp = xq4_all + (int64_t)tk * k4 + b32 * 8;
-                        int4 xlo = __ldg((const int4*)xp);
-                        int4 xhi = __ldg((const int4*)(xp + 4));
-                        float2 ds0 = __ldg(a.x_ds + (int64_t)tk * n_sub16 + b32 * 2);
-                        if constexpr (DUAL_SCALE) {
-                            int id0 = __dp4a((int)w8[0], xlo.x, __dp4a((int)w8[1], xlo.y, __dp4a((int)w8[2], xlo.z, __dp4a((int)w8[3], xlo.w, 0))));
-                            int id1 = __dp4a((int)w8[4], xhi.x, __dp4a((int)w8[5], xhi.y, __dp4a((int)w8[6], xhi.z, __dp4a((int)w8[7], xhi.w, 0))));
-                            acc[p] = fmaf(ds0.x, fmaf(dl0, (float)id0, dl1 * (float)id1), acc[p]);
-                        } else {
-                            int id = __dp4a((int)w8[0], xlo.x, __dp4a((int)w8[1], xlo.y, __dp4a((int)w8[2], xlo.z, __dp4a((int)w8[3], xlo.w, 0))));
-                            id     = __dp4a((int)w8[4], xhi.x, __dp4a((int)w8[5], xhi.y, __dp4a((int)w8[6], xhi.z, __dp4a((int)w8[7], xhi.w, id))));
-                            acc[p] = fmaf(dl0 * ds0.x, (float)id, acc[p]);
-                            if constexpr (HAS_MIN) {
-                                float sx = ds0.y + __ldg(a.x_ds + (int64_t)tk * n_sub16 + b32 * 2 + 1).y;
-                                acc[p] = fmaf(-ml, sx, acc[p]);
+                    for (int p = 0; p < 4; ++p) {
+                        if (p < n_p) {
+                            int tk = s_toks[p];
+                            const int32_t* xp = xq4_all + (int64_t)tk * k4 + b32 * 8;
+                            int4 xlo = __ldg((const int4*)xp);
+                            int4 xhi = __ldg((const int4*)(xp + 4));
+                            float2 ds0 = __ldg(a.x_ds + (int64_t)tk * n_sub16 + b32 * 2);
+                            if constexpr (DUAL_SCALE) {
+                                int id0 = __dp4a((int)w8[0], xlo.x, __dp4a((int)w8[1], xlo.y, __dp4a((int)w8[2], xlo.z, __dp4a((int)w8[3], xlo.w, 0))));
+                                int id1 = __dp4a((int)w8[4], xhi.x, __dp4a((int)w8[5], xhi.y, __dp4a((int)w8[6], xhi.z, __dp4a((int)w8[7], xhi.w, 0))));
+                                acc[p] = fmaf(ds0.x, fmaf(dl0, (float)id0, dl1 * (float)id1), acc[p]);
+                            } else {
+                                int id = __dp4a((int)w8[0], xlo.x, __dp4a((int)w8[1], xlo.y, __dp4a((int)w8[2], xlo.z, __dp4a((int)w8[3], xlo.w, 0))));
+                                id     = __dp4a((int)w8[4], xhi.x, __dp4a((int)w8[5], xhi.y, __dp4a((int)w8[6], xhi.z, __dp4a((int)w8[7], xhi.w, id))));
+                                acc[p] = fmaf(dl0 * ds0.x, (float)id, acc[p]);
+                                if constexpr (HAS_MIN) {
+                                    float sx = ds0.y + __ldg(a.x_ds + (int64_t)tk * n_sub16 + b32 * 2 + 1).y;
+                                    acc[p] = fmaf(-ml, sx, acc[p]);
+                                }
                             }
                         }
                     }
@@ -3556,54 +3591,58 @@ LF_DEV float qsc_q4kp_warp_exact_dot(
     int pair = lane & 3;
     int b0 = lane >> 2;
     int src_lane = lane & ~3;
+    int n_blocks_round = (n_blocks + 7) & ~7;
     float acc = 0.f;
 
-    for (int blk = b0; blk < n_blocks; blk += 8) {
-        uint4 hdr = (pair == 0) ? __ldg((const uint4*)(p_row + (int64_t)blk * 16)) : make_uint4(0u, 0u, 0u, 0u);
+    for (int blk = b0; blk < n_blocks_round; blk += 8) {
+        bool valid = (blk < n_blocks);
+        uint4 hdr = (valid && pair == 0) ? __ldg((const uint4*)(p_row + (int64_t)blk * 16)) : make_uint4(0u, 0u, 0u, 0u);
         hdr.x = __shfl_sync(0xffffffffu, hdr.x, src_lane);
         hdr.y = __shfl_sync(0xffffffffu, hdr.y, src_lane);
         hdr.z = __shfl_sync(0xffffffffu, hdr.z, src_lane);
         hdr.w = __shfl_sync(0xffffffffu, hdr.w, src_lane);
-        float d = __half2float(__ushort_as_half((uint16_t)(hdr.x & 0xFFFFu))) * tsc;
-        float mn = __half2float(__ushort_as_half((uint16_t)(hdr.x >> 16))) * tsc;
-        uint8_t sc_lo, mn_lo, sc_hi, mn_hi;
-        qsc_scale_min_k4_u4(2 * pair, hdr, sc_lo, mn_lo);
-        qsc_scale_min_k4_u4(2 * pair + 1, hdr, sc_hi, mn_hi);
-        float dl_lo = d * (float)sc_lo, ml_lo = mn * (float)mn_lo;
-        float dl_hi = d * (float)sc_hi, ml_hi = mn * (float)mn_hi;
+        if (valid) {
+            float d = __half2float(__ushort_as_half((uint16_t)(hdr.x & 0xFFFFu))) * tsc;
+            float mn = __half2float(__ushort_as_half((uint16_t)(hdr.x >> 16))) * tsc;
+            uint8_t sc_lo, mn_lo, sc_hi, mn_hi;
+            qsc_scale_min_k4_u4(2 * pair, hdr, sc_lo, mn_lo);
+            qsc_scale_min_k4_u4(2 * pair + 1, hdr, sc_hi, mn_hi);
+            float dl_lo = d * (float)sc_lo, ml_lo = mn * (float)mn_lo;
+            float dl_hi = d * (float)sc_hi, ml_hi = mn * (float)mn_hi;
 
-        uint4 h = __ldg((const uint4*)(hi_row + (int64_t)blk * 64 + pair * 16));
-        uint4 l = __ldg((const uint4*)(lo_row + (int64_t)blk * 64 + pair * 16));
-        int s_lo = blk * 16 + (2 * pair) * 2;
-        int s_hi = s_lo + 2;
+            uint4 h = __ldg((const uint4*)(hi_row + (int64_t)blk * 64 + pair * 16));
+            uint4 l = __ldg((const uint4*)(lo_row + (int64_t)blk * 64 + pair * 16));
+            int s_lo = blk * 16 + (2 * pair) * 2;
+            int s_hi = s_lo + 2;
 
-        uint4 xl0 = __ldg(x16 + s_lo);
-        uint4 xl1 = __ldg(x16 + s_lo + 1);
-        int id0 = qsc_dp4a_u(((h.x & 0x03030303u) << 2) | (l.x & 0x03030303u), xl0.x, 0);
-        id0 = qsc_dp4a_u(((h.y & 0x03030303u) << 2) | (l.y & 0x03030303u), xl0.y, id0);
-        id0 = qsc_dp4a_u(((h.z & 0x03030303u) << 2) | (l.z & 0x03030303u), xl0.z, id0);
-        id0 = qsc_dp4a_u(((h.w & 0x03030303u) << 2) | (l.w & 0x03030303u), xl0.w, id0);
-        int id1 = qsc_dp4a_u((((h.x >> 2) & 0x03030303u) << 2) | ((l.x >> 2) & 0x03030303u), xl1.x, 0);
-        id1 = qsc_dp4a_u((((h.y >> 2) & 0x03030303u) << 2) | ((l.y >> 2) & 0x03030303u), xl1.y, id1);
-        id1 = qsc_dp4a_u((((h.z >> 2) & 0x03030303u) << 2) | ((l.z >> 2) & 0x03030303u), xl1.z, id1);
-        id1 = qsc_dp4a_u((((h.w >> 2) & 0x03030303u) << 2) | ((l.w >> 2) & 0x03030303u), xl1.w, id1);
-        float2 d0 = __ldg(xds + s_lo);
-        float2 d1 = __ldg(xds + s_lo + 1);
-        acc += dl_lo * (d0.x * (float)id0 + d1.x * (float)id1) - ml_lo * (d0.y + d1.y);
+            uint4 xl0 = __ldg(x16 + s_lo);
+            uint4 xl1 = __ldg(x16 + s_lo + 1);
+            int id0 = qsc_dp4a_u(((h.x & 0x03030303u) << 2) | (l.x & 0x03030303u), xl0.x, 0);
+            id0 = qsc_dp4a_u(((h.y & 0x03030303u) << 2) | (l.y & 0x03030303u), xl0.y, id0);
+            id0 = qsc_dp4a_u(((h.z & 0x03030303u) << 2) | (l.z & 0x03030303u), xl0.z, id0);
+            id0 = qsc_dp4a_u(((h.w & 0x03030303u) << 2) | (l.w & 0x03030303u), xl0.w, id0);
+            int id1 = qsc_dp4a_u((((h.x >> 2) & 0x03030303u) << 2) | ((l.x >> 2) & 0x03030303u), xl1.x, 0);
+            id1 = qsc_dp4a_u((((h.y >> 2) & 0x03030303u) << 2) | ((l.y >> 2) & 0x03030303u), xl1.y, id1);
+            id1 = qsc_dp4a_u((((h.z >> 2) & 0x03030303u) << 2) | ((l.z >> 2) & 0x03030303u), xl1.z, id1);
+            id1 = qsc_dp4a_u((((h.w >> 2) & 0x03030303u) << 2) | ((l.w >> 2) & 0x03030303u), xl1.w, id1);
+            float2 d0 = __ldg(xds + s_lo);
+            float2 d1 = __ldg(xds + s_lo + 1);
+            acc += dl_lo * (d0.x * (float)id0 + d1.x * (float)id1) - ml_lo * (d0.y + d1.y);
 
-        uint4 xh0 = __ldg(x16 + s_hi);
-        uint4 xh1 = __ldg(x16 + s_hi + 1);
-        int ih0 = qsc_dp4a_u((((h.x >> 4) & 0x03030303u) << 2) | ((l.x >> 4) & 0x03030303u), xh0.x, 0);
-        ih0 = qsc_dp4a_u((((h.y >> 4) & 0x03030303u) << 2) | ((l.y >> 4) & 0x03030303u), xh0.y, ih0);
-        ih0 = qsc_dp4a_u((((h.z >> 4) & 0x03030303u) << 2) | ((l.z >> 4) & 0x03030303u), xh0.z, ih0);
-        ih0 = qsc_dp4a_u((((h.w >> 4) & 0x03030303u) << 2) | ((l.w >> 4) & 0x03030303u), xh0.w, ih0);
-        int ih1 = qsc_dp4a_u((((h.x >> 6) & 0x03030303u) << 2) | ((l.x >> 6) & 0x03030303u), xh1.x, 0);
-        ih1 = qsc_dp4a_u((((h.y >> 6) & 0x03030303u) << 2) | ((l.y >> 6) & 0x03030303u), xh1.y, ih1);
-        ih1 = qsc_dp4a_u((((h.z >> 6) & 0x03030303u) << 2) | ((l.z >> 6) & 0x03030303u), xh1.z, ih1);
-        ih1 = qsc_dp4a_u((((h.w >> 6) & 0x03030303u) << 2) | ((l.w >> 6) & 0x03030303u), xh1.w, ih1);
-        float2 h0 = __ldg(xds + s_hi);
-        float2 h1 = __ldg(xds + s_hi + 1);
-        acc += dl_hi * (h0.x * (float)ih0 + h1.x * (float)ih1) - ml_hi * (h0.y + h1.y);
+            uint4 xh0 = __ldg(x16 + s_hi);
+            uint4 xh1 = __ldg(x16 + s_hi + 1);
+            int ih0 = qsc_dp4a_u((((h.x >> 4) & 0x03030303u) << 2) | ((l.x >> 4) & 0x03030303u), xh0.x, 0);
+            ih0 = qsc_dp4a_u((((h.y >> 4) & 0x03030303u) << 2) | ((l.y >> 4) & 0x03030303u), xh0.y, ih0);
+            ih0 = qsc_dp4a_u((((h.z >> 4) & 0x03030303u) << 2) | ((l.z >> 4) & 0x03030303u), xh0.z, ih0);
+            ih0 = qsc_dp4a_u((((h.w >> 4) & 0x03030303u) << 2) | ((l.w >> 4) & 0x03030303u), xh0.w, ih0);
+            int ih1 = qsc_dp4a_u((((h.x >> 6) & 0x03030303u) << 2) | ((l.x >> 6) & 0x03030303u), xh1.x, 0);
+            ih1 = qsc_dp4a_u((((h.y >> 6) & 0x03030303u) << 2) | ((l.y >> 6) & 0x03030303u), xh1.y, ih1);
+            ih1 = qsc_dp4a_u((((h.z >> 6) & 0x03030303u) << 2) | ((l.z >> 6) & 0x03030303u), xh1.z, ih1);
+            ih1 = qsc_dp4a_u((((h.w >> 6) & 0x03030303u) << 2) | ((l.w >> 6) & 0x03030303u), xh1.w, ih1);
+            float2 h0 = __ldg(xds + s_hi);
+            float2 h1 = __ldg(xds + s_hi + 1);
+            acc += dl_hi * (h0.x * (float)ih0 + h1.x * (float)ih1) - ml_hi * (h0.y + h1.y);
+        }
     }
     return lf_warp_sum(acc);
 }
@@ -3635,21 +3674,24 @@ extern "C" __global__ __launch_bounds__(128, 8) void qsc_q4kp_screen_m1(const __
         int b0 = lane >> 2;
         int src_lane = lane & ~3;
         float c0 = 0.f, m0 = 0.f, c1 = 0.f, m1 = 0.f;
+        int n_blocks_round = (n_blocks + 7) & ~7;
 
-        for (int blk = b0; blk < n_blocks; blk += 8) {
+        for (int blk = b0; blk < n_blocks_round; blk += 8) {
             int s_lo = blk * 16 + (2 * pair) * 2;
             int s_hi = s_lo + 2;
+            bool valid = (blk < n_blocks);
 
-            uint4 hdr0 = (pair == 0) ? __ldcs((const uint4*)(p0 + (int64_t)blk * 16)) : make_uint4(0u, 0u, 0u, 0u);
+            uint4 hdr0 = (valid && pair == 0) ? __ldcs((const uint4*)(p0 + (int64_t)blk * 16)) : make_uint4(0u, 0u, 0u, 0u);
             hdr0.x = __shfl_sync(0xffffffffu, hdr0.x, src_lane);
             hdr0.y = __shfl_sync(0xffffffffu, hdr0.y, src_lane);
             hdr0.z = __shfl_sync(0xffffffffu, hdr0.z, src_lane);
             hdr0.w = __shfl_sync(0xffffffffu, hdr0.w, src_lane);
-            uint4 hdr1 = (has1 && pair == 0) ? __ldcs((const uint4*)(p1 + (int64_t)blk * 16)) : make_uint4(0u, 0u, 0u, 0u);
+            uint4 hdr1 = (valid && has1 && pair == 0) ? __ldcs((const uint4*)(p1 + (int64_t)blk * 16)) : make_uint4(0u, 0u, 0u, 0u);
             hdr1.x = __shfl_sync(0xffffffffu, hdr1.x, src_lane);
             hdr1.y = __shfl_sync(0xffffffffu, hdr1.y, src_lane);
             hdr1.z = __shfl_sync(0xffffffffu, hdr1.z, src_lane);
             hdr1.w = __shfl_sync(0xffffffffu, hdr1.w, src_lane);
+            if (!valid) continue;
 
             uint4 w0 = __ldcs((const uint4*)(hi0 + (int64_t)blk * 64 + pair * 16));
             uint4 w1 = has1 ? __ldcs((const uint4*)(hi1 + (int64_t)blk * 64 + pair * 16)) : make_uint4(0u, 0u, 0u, 0u);

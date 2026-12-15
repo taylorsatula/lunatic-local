@@ -1054,6 +1054,7 @@ LF_KERNEL(fl_router_topk_stage1, FlintMoeArgs) {
                 best_e = oe;
             }
         }
+        best_e = min(best_e, ne - 1);
         if ((best_e & 31) == lane) sv[best_e >> 5] = -1.f;
         if (lane == 0) {
             a.out_ids[(int64_t)m * k_sel + r] = best_e;
@@ -1081,6 +1082,7 @@ LF_KERNEL(fl_router_topk_stage2, FlintMoeArgs) {
     if (ne > 256 || total_pairs <= 0) return;
 
     s_counts[tid] = 0;
+    s_cursor[tid] = 0;
     __syncthreads();
     for (int i = tid; i < total_pairs; i += 256) {
         atomicAdd(&s_counts[a.out_ids[i]], 1);

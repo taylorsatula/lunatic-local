@@ -38,7 +38,8 @@ impl TpInklingDraftSync {
 
     /// Rank 0 publishes the sampled round's verdict (`emitted` tokens) so Rank 1 never
     /// samples independently — eliminates cross-rank emitted-count divergence by construction.
-    /// `round1 == 0` carries the initial anchor.
+    /// `round1 == 0` carries the initial anchor; the sequence is published as `round1 + 1` so that
+    /// round 0 is distinguishable from the initial `0` sentinel (`0 >= 0` is always true).
     #[inline]
     pub fn publish_verdict(&self, round1: u64, emitted: usize, toks: &[u32]) {
         let s = &self.verdict_slots[(round1 as usize) & 3];
@@ -46,13 +47,13 @@ impl TpInklingDraftSync {
         for (i, &t) in toks.iter().enumerate().take(MAX_SPEC_WIDTH) {
             s[1 + i].store(t, Ordering::Relaxed);
         }
-        self.verdict_seq.store(round1, Ordering::Release);
+        self.verdict_seq.store(round1 + 1, Ordering::Release);
     }
 
     #[inline]
     pub fn wait_verdict(&self, round1: u64, out_toks: &mut [u32; MAX_SPEC_WIDTH]) -> Option<usize> {
         loop {
-            if self.verdict_seq.load(Ordering::Acquire) >= round1 {
+            if self.verdict_seq.load(Ordering::Acquire) >= round1 + 1 {
                 break;
             }
             if self.aborted.load(Ordering::Acquire) {
@@ -282,11 +283,19 @@ impl MultiSlotPool {
         max_rows: usize,
         n_slots: usize,
         kv_fp8: bool,
+        shared_free_bytes: Option<usize>,
     ) -> Result<Self> {
         let t = &cfg.text;
         let h = t.hidden_size;
         let kv_dim = t.num_key_value_heads * t.head_dim;
         let hist = t.sconv_kernel_size - 1;
+        // The local SWA ring only needs the decode window plus slack for the max verify width
+        // (`sliding_window_size + 64`). A ragged prefill launch writes every position of a segment
+        // (`0..L`) before any query reads it, so the ragged segment length is bounded to this
+        // `ring_cap` at the ragged entry points (see `max_ragged_rows` and
+        // `prefill_single_mslot_long`) instead of growing the ring — growing it to
+        // `sliding_window_size + max_rows + 16` costs ~4x the per-slot VRAM and collapses
+        // `slot_ctx_cap` at high `--slots`.
         let ring_cap = t.sliding_window_size + 64;
         let local_cache_mode = if kv_fp8 { 3 } else { 1 };
         let global_cache_mode = if kv_fp8 { 2 } else { 0 };
@@ -329,7 +338,12 @@ impl MultiSlotPool {
         let fixed_per_slot = conv_bytes + num_local * per_local_kv;
         let total_slots = n_slots + 1;
 
-        let slot_ctx_cap = if let Ok((free_bytes, _total_bytes)) = ctx.mem_info() {
+        // TP=2 passes the tighter of both ranks' free-VRAM figures so every rank derives the same
+        // `slot_ctx_cap` that serve advertises from rank 0; otherwise a rank with less free VRAM
+        // bails in prefill validation while rank 0 launches the TP collective and blocks forever on
+        // rank 1's sync flags.
+        let free_probe = shared_free_bytes.or_else(|| ctx.mem_info().ok().map(|(f, _)| f));
+        let slot_ctx_cap = if let Some(free_bytes) = free_probe {
             let reserve = (1152usize) << 20; // leave 1.125 GiB headroom for CUDA Graphs & driver
             let avail = free_bytes.saturating_sub(reserve);
             let avail_per_slot = avail / total_slots.max(1);
@@ -392,7 +406,9 @@ impl MultiSlotPool {
         d_visit_ptrs.zero()?;
         let d_batch_io = DeviceBuffer::alloc(ctx, 4096)?;
         d_batch_io.zero()?;
-        let max_ragged_rows = max_rows.max(MAX_BATCH_SLOTS);
+        // Never let one ragged launch cover more rows than the ring can hold distinct positions.
+        let max_ragged_rows = max_rows.max(MAX_BATCH_SLOTS).min(ring_cap);
+        debug_assert!(ring_cap >= max_ragged_rows && ring_cap > t.sliding_window_size);
         let d_ragged_meta = DeviceBuffer::alloc(ctx, (max_ragged_rows * 12 + 1024).max(2048))?;
         d_ragged_meta.zero()?;
 
@@ -935,6 +951,12 @@ impl Scratch {
         let tb = d_transient.ptr();
         let ps = |off: usize| PtrSlice(tb + off as u64);
 
+        // `d_eoff` holds the router offsets `[0..n_exp]` plus a scratch tail that the `ink2_moe_*`
+        // kernels address by fixed word offsets from `n_experts`: `sync_u32` at `+2`, persistent
+        // `mid_amax_u32` at `+8`, `bdesc` at `+16` (1 + tot_b words), and the `*_fused_m8` /
+        // `ink2_nvfp4_w13_m8` inline-qmid counters at `+256/+260/+300/+388/+432/+516`. 1024 words of
+        // tail covers a 512-pair mslot batch only when those counter kernels are gated to
+        // `n_rows <= 16` / `total_pairs <= 128` (see `run_fast_m8_moe`'s `fused_m8_ok`).
         let d_eoff = alloc((n_exp + 1024) * 4)?;
         d_eoff.zero()?;
         let d_splitk_ctrs = alloc((256 + 256 * 256).max(t.num_key_value_heads * 16) * 4)?;
@@ -1212,6 +1234,7 @@ impl InklingCuda {
             has_mtp,
             None,
             true,
+            None,
         )
     }
 
@@ -1320,6 +1343,7 @@ impl InklingCuda {
             has_mtp,
             None,
             true,
+            None,
         )
     }
 
@@ -1422,8 +1446,14 @@ impl InklingCuda {
         let mtp1 = load_rank_mtp(&ctx1, &s1, &k1, &mut w1)?;
         let has_mtp = mtp0.is_some() && mtp1.is_some();
 
-        let mut r0 = Self::finish_open(devices[0], sm0, ctx0, s0, pf0, ef0, ej0, k0, local_cfg.clone(), w0, mtp0, ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[0].clone()), false)?;
-        let mut r1 = Self::finish_open(devices[1], sm1, ctx1, s1, pf1, ef1, ej1, k1, local_cfg, w1, mtp1, ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[1].clone()), false)?;
+        // Negotiate one shared per-slot context cap across both TP ranks (see `MultiSlotPool::allocate`).
+        let shared_free_bytes = match (ctx0.mem_info(), ctx1.mem_info()) {
+            (Ok((f0, _)), Ok((f1, _))) => Some(f0.min(f1)),
+            (Ok((f, _)), Err(_)) | (Err(_), Ok((f, _))) => Some(f),
+            _ => None,
+        };
+        let mut r0 = Self::finish_open(devices[0], sm0, ctx0, s0, pf0, ef0, ej0, k0, local_cfg.clone(), w0, mtp0, ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[0].clone()), false, shared_free_bytes)?;
+        let mut r1 = Self::finish_open(devices[1], sm1, ctx1, s1, pf1, ef1, ej1, k1, local_cfg, w1, mtp1, ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[1].clone()), false, shared_free_bytes)?;
 
         if r0.cfg.text.vocab_size > 10_000 && !env_flag("INK_NO_WARMUP") {
             std::thread::scope(|scope| -> Result<()> {
@@ -1507,8 +1537,14 @@ impl InklingCuda {
         };
         let has_mtp = mtp0.is_some() && mtp1.is_some();
 
-        let mut r0 = Self::finish_open(devices[0], sm0, ctx0, s0, pf0, ef0, ej0, k0, local_cfg.clone(), w0, mtp0, ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[0].clone()), false)?;
-        let mut r1 = Self::finish_open(devices[1], sm1, ctx1, s1, pf1, ef1, ej1, k1, local_cfg, w1, mtp1, ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[1].clone()), false)?;
+        // Negotiate one shared per-slot context cap across both TP ranks (see `MultiSlotPool::allocate`).
+        let shared_free_bytes = match (ctx0.mem_info(), ctx1.mem_info()) {
+            (Ok((f0, _)), Ok((f1, _))) => Some(f0.min(f1)),
+            (Ok((f, _)), Err(_)) | (Err(_), Ok((f, _))) => Some(f),
+            _ => None,
+        };
+        let mut r0 = Self::finish_open(devices[0], sm0, ctx0, s0, pf0, ef0, ej0, k0, local_cfg.clone(), w0, mtp0, ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[0].clone()), false, shared_free_bytes)?;
+        let mut r1 = Self::finish_open(devices[1], sm1, ctx1, s1, pf1, ef1, ej1, k1, local_cfg, w1, mtp1, ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[1].clone()), false, shared_free_bytes)?;
 
         if r0.cfg.text.vocab_size > 10_000 && !env_flag("INK_NO_WARMUP") {
             std::thread::scope(|scope| -> Result<()> {
@@ -1542,6 +1578,7 @@ impl InklingCuda {
         has_mtp: bool,
         tp_ep: Option<crate::tp::TpRankEndpoints>,
         run_warmup: bool,
+        shared_free_bytes: Option<usize>,
     ) -> Result<Self> {
         let multi_slot = n_slots > 1;
         let scratch = Scratch::allocate(&ctx, &cfg, max_rows, has_mtp, multi_slot)?;
@@ -1564,7 +1601,7 @@ impl InklingCuda {
             slot.d_sconv_ptrs.write(0, bytemuck::cast_slice(&sconv_pairs))?;
         }
         let mslot = if multi_slot {
-            Some(MultiSlotPool::allocate(&ctx, &cfg, ctx_len, scratch.max_rows, n_slots, opts.kv_fp8)?)
+            Some(MultiSlotPool::allocate(&ctx, &cfg, ctx_len, scratch.max_rows, n_slots, opts.kv_fp8, shared_free_bytes)?)
         } else {
             None
         };
@@ -2196,6 +2233,12 @@ impl InklingCuda {
             }
 
             // Clone KV + ShortConv state to any duplicate-prompt followers and sample each follower independently!
+            // Leader logit rows `0..num_segs` are live until every leader's fan-out has run (and are
+            // never regenerated), so follower copies are staged at rows `num_segs + fi` instead of
+            // rows `0..fi`, which would clobber a later leader's logits.
+            let max_logit_rows = self.scratch.max_logit_rows;
+            let stage_rows = num_segs.min(max_logit_rows.saturating_sub(1));
+            let follower_chunk = max_logit_rows.saturating_sub(stage_rows).max(1);
             for (b_i, li) in (cur..batch_end).enumerate() {
                 if followers_of[li].is_empty() {
                     continue;
@@ -2203,15 +2246,15 @@ impl InklingCuda {
                 let lead_ri = leaders[li];
                 let (lead_slot, lead_ids, _) = reqs[lead_ri];
                 let lead_logit_ptr = self.scratch.d_logits.ptr() + (b_i * v * 4) as u64;
-                for f_chunk in followers_of[li].chunks(MAX_BATCH_SLOTS) {
+                for f_chunk in followers_of[li].chunks(follower_chunk) {
                     let nf = f_chunk.len();
                     let mut f_cfgs = [0.0_f32; MAX_BATCH_SLOTS * 4];
                     let mut f_seeds = [0u64; MAX_BATCH_SLOTS];
                     for (fi, &f_ri) in f_chunk.iter().enumerate() {
                         let (dst_slot, _, f_samp) = reqs[f_ri];
                         self.clone_seq_slot(lead_slot, dst_slot, lead_ids.len())?;
-                        // Materialize leader's logit vector at row `fi` if `fi != b_i`
-                        let dst_logit_ptr = self.scratch.d_logits.ptr() + (fi * v * 4) as u64;
+                        // Materialize leader's logit vector at the follower's own staging row
+                        let dst_logit_ptr = self.scratch.d_logits.ptr() + ((stage_rows + fi) * v * 4) as u64;
                         if dst_logit_ptr != lead_logit_ptr {
                             crate::runtime::copy_dtod_async(dst_logit_ptr, lead_logit_ptr, v * 4, &self.stream)?;
                         }
@@ -2227,7 +2270,7 @@ impl InklingCuda {
                     ms.d_batch_io.write_async(768, bytemuck::cast_slice(&f_cfgs[..nf * 4]), &self.stream)?;
                     ms.d_batch_io.write_async(1792, bytemuck::cast_slice(&f_seeds[..nf]), &self.stream)?;
                     let mut samp = Ink2VocabRedArgs {
-                        logits: self.scratch.d_logits.ptr(),
+                        logits: self.scratch.d_logits.ptr() + (stage_rows * v * 4) as u64,
                         out_tok: ms.out_toks_ptr(),
                         temp_ptr: ms.sample_cfgs_ptr(),
                         rng_ptr: ms.rng_seeds_ptr(),
@@ -2254,7 +2297,10 @@ impl InklingCuda {
 
     fn prefill_single_mslot_long(&mut self, slot: usize, ids: &[u32]) -> Result<()> {
         self.reset_seq_slot(slot)?;
-        let max_r = self.scratch.max_rows;
+        // Bound the first ragged chunk by `ring_cap`: that launch writes positions `0..step` into the
+        // local SWA ring before any query reads, so `step > ring_cap` would alias ring slots.
+        let ring_cap = self.mslot.as_ref().map_or(usize::MAX, |m| m.ring_cap);
+        let max_r = self.scratch.max_rows.min(ring_cap);
         let h = self.cfg.text.hidden_size;
         let num_visits = self.cfg.text.num_visits();
         {
@@ -3187,6 +3233,9 @@ impl InklingCuda {
         let gamma = bs.saturating_sub(1);
         let adaptive_spec = self.opts.adaptive_spec && bs == 8;
 
+        // Shared with the `m = 1` fallback loop below: both paths consume the same verdict mailbox
+        // so a TP=2 follower never samples independently (and every embedded anchor stays symmetric).
+        let mut sync_round = 0u64;
         if use_spec && adaptive_spec && max_new > 1 && self.slot.pos + bs <= self.slot.ctx_cap && (anchor as usize) < self.cfg.text.unpadded_vocab_size {
             self.ctx.bind()?;
             if let Some(mtp) = self.mtp.as_mut() {
@@ -3228,7 +3277,6 @@ impl InklingCuda {
             let mut sfx_index = SuffixHashTable::new();
             sfx_index.ingest_from(&ctx_hist, 0);
 
-            let mut sync_round = 0u64;
             let mut w_hist = [0u32; MAX_SPEC_WIDTH + 1];
             while out.len() < max_new && self.slot.pos < self.slot.ctx_cap {
                 let rem_toks = max_new - out.len();
@@ -3634,11 +3682,27 @@ impl InklingCuda {
             if !use_spec || !greedy || rem_toks <= 1 || rem_ctx < bs || (anchor as usize) >= self.cfg.text.unpadded_vocab_size {
                 let t_v = std::time::Instant::now();
                 let pos = self.slot.pos;
+                if !greedy {
+                    sync_round += 1;
+                }
                 let tok = if greedy {
                     self.step_m1(anchor, pos)?
+                } else if is_follower {
+                    // Rank 1 runs the forward for state, then follows Rank 0's sampled token.
+                    let (_, _logits) = self.step_logits_inner(anchor, pos, false)?;
+                    let (sync, _) = draft_sync.unwrap();
+                    let mut vt = [0u32; MAX_SPEC_WIDTH];
+                    let Some(_) = sync.wait_verdict(sync_round, &mut vt) else {
+                        bail!("TP rank 0 aborted during Inkling speculative decode");
+                    };
+                    vt[0]
                 } else {
                     let (_, logits) = self.step_logits_inner(anchor, pos, false)?;
-                    sample_host_logits(&logits, sample.unwrap().0, &mut rng)
+                    let t = sample_host_logits(&logits, sample.unwrap().0, &mut rng);
+                    if let Some((sync, true)) = draft_sync {
+                        sync.publish_verdict(sync_round, 1, &[t]);
+                    }
+                    t
                 };
                 stats.verify_secs += t_v.elapsed().as_secs_f64();
                 out.push(tok);
@@ -4812,7 +4876,7 @@ impl InklingCuda {
                 [if fast_gqa { 256 } else { 128 }, 1, 1],
                 &mut gqa,
             )?;
-        } else if fast_gqa && t_cfg.d_rel <= 16 && n_rows >= 64 {
+        } else if fast_gqa && t_cfg.d_rel <= 16 && n_rows >= 64 && !is_mslot_dec {
             let use_fp8_fa = (self.sm.has_fp8_hw() || self.force_fp8_prefill_attn)
                 && self.opts.fp8_prefill_attn_auto
                 && !is_local
@@ -4841,7 +4905,7 @@ impl InklingCuda {
                     &mut gqa,
                 )?;
             }
-        } else if fast_gqa && group == 3 && t_cfg.d_rel <= 16 && n_rows == 1 && !is_local && (use_pos_ptr || start_pos >= 256) {
+        } else if fast_gqa && group == 3 && t_cfg.d_rel <= 16 && n_rows == 1 && !is_local && !is_mslot_dec && (use_pos_ptr || start_pos >= 256) {
             // 8-warp SIMT GQA-3 Split-KV (`8 KV heads x 32 splits = 256 CTAs x 8 warps = 2,048 warps`!)
             // Saturates 170-SM RTX 5090 GDDR7 on 4K–32K global decode (eliminating 2-warp TC under-occupancy!)
             let num_splits: u32 = if self.kernels.sm_count >= 128 { 32 } else { 16 };
@@ -4850,7 +4914,7 @@ impl InklingCuda {
             gqa._pad = 0x20000 | (num_splits as i32);
             self.launch_pdl("ink2_gqa_decode_g3_splitk", [1, t_cfg.num_key_value_heads as u32, num_splits], [256, 1, 1], &mut gqa)?;
             self.launch_pdl("ink2_gqa_splitk_reduce", [1, t_cfg.num_attention_heads as u32, 1], [128, 1, 1], &mut gqa)?;
-        } else if fast_gqa && group == 3 && t_cfg.d_rel <= 16 && n_rows * group <= 96 && (use_pos_ptr || start_pos + n_rows >= 256) {
+        } else if fast_gqa && group == 3 && t_cfg.d_rel <= 16 && n_rows * group <= 96 && !is_mslot_dec && (use_pos_ptr || start_pos + n_rows >= 256) {
             let num_splits: u32 = if is_local {
                 16
             } else if self.kernels.sm_count >= 128 || self.slot.ctx_cap > 40_960 {
@@ -5223,6 +5287,12 @@ impl InklingCuda {
             && total_pairs <= 128
             && fuse_combine_sconv;
         let fast_moe_row_cap = if is_mslot_dec { MAX_BATCH_SLOTS } else { MAX_SPEC_WIDTH };
+        // The `*_fused_m8` kernels carve `sync_q/w13_done/quant_done/mid_amax_u32` out of
+        // `expert_offsets[n_experts + 256 + {0, 4, 132, 260}]` with 128-word windows and document a
+        // `m <= 16` contract, so `n_rows <= 16` and `total_pairs <= 128` (which also bounds
+        // `tot_b <= 128`) are hard preconditions; the bucket-64 MultiSlotDecode path (up to 512
+        // pairs, `tot_b` up to 176) must stay on the 3-launch `w13 -> quant_mid -> w2` chain.
+        let fused_m8_ok = n_rows <= MAX_SPEC_WIDTH && total_pairs <= 128;
         let run_fast_m8_moe = !run_persist_moe
             && !is_qsc_layer
             && n_rows <= fast_moe_row_cap
@@ -5331,6 +5401,7 @@ impl InklingCuda {
                 if run_persist_moe {
                     self.launch_pdl("ink2_nvfp4_mlp_persistent", [self.nvfp4_persist_ctas, 1, 1], [128, 1, 1], &mut nv)?;
                 } else if run_fast_m8_moe
+                    && fused_m8_ok
                     && fuse_combine_sconv
                     && (2 * t_cfg.intermediate_size).is_multiple_of(16)
                     && h.is_multiple_of(16)
@@ -5343,6 +5414,7 @@ impl InklingCuda {
                     let m2_b2 = (h as u32).div_ceil(128);
                     let inline_qmid = *repacked
                         && t_cfg.intermediate_size == 1152
+                        && fused_m8_ok
                         && env_flag("INK_INLINE_QMID");
                     if inline_qmid {
                         nv._pad |= 2;
@@ -5397,6 +5469,7 @@ impl InklingCuda {
                 if run_persist_moe && t_cfg.intermediate_size.is_multiple_of(32) {
                     self.launch_pdl("ink2_mxfp8_mlp_persistent", [self.mxfp8_persist_ctas, 1, 1], [128, 1, 1], &mut mx)?;
                 } else if run_fast_m8_moe
+                    && fused_m8_ok
                     && fuse_combine_sconv
                     && t_cfg.intermediate_size.is_multiple_of(32)
                     && h.is_multiple_of(16)

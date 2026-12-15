@@ -832,7 +832,7 @@ impl QscLinear {
         out_ptr: u64,
         split_k: usize,
     ) -> Result<bool> {
-        if self.rows == 0 || self.cols == 0 || split_k < 2 || self.q6kp_lo2_off > 0 {
+        if self.rows == 0 || self.cols == 0 || split_k < 2 || self.q6kp_lo2_off > 0 || self.q4kp_lo2_off > 0 {
             return Ok(false);
         }
         let is_scalar = matches!(self.canonical, Canonical::Bf16 | Canonical::F32);
@@ -925,6 +925,14 @@ impl QscLinear {
         if m == 0 || self.rows == 0 {
             return Ok(());
         }
+        // A Q6KP-repacked matrix (`hi4` + `lo2` planar layout) is only decoded by the
+        // `qsc_gemv_q6kp_m4` (`m <= 4`) dispatch and the screened argmax kernels; no other
+        // kernel understands the layout, so refuse instead of silently decoding it as
+        // interleaved Q6_K.
+        ensure!(
+            (self.q6kp_lo2_off == 0 && self.q4kp_lo2_off == 0) || m <= 4,
+            "Q6KP/Q4KP-repacked matrix supports m <= 4 only (got m={m})"
+        );
         let is_scalar = matches!(self.canonical, Canonical::F32 | Canonical::F16 | Canonical::Bf16);
         let (x_ptr, ds_ptr, x_is_q8) = if is_scalar {
             if x_bf16_ptr != 0 {
@@ -1605,7 +1613,11 @@ impl QscMoeExperts {
             Canonical::Iq1M if is_m1_w2_8l => Some("qsc_moe_w2_iq1m_m1_8l"),
             _ => None,
         };
+        // The `_m1` kernels read `expert_offsets[n_experts + 1 + slot]` (direct active-expert
+        // layout), which only an `act_kind & 0x100` router writes; any other caller (Inkling,
+        // `act_kind == 0`) must stay on the compaction kernels (`total_pairs <= 128` branch).
         if tokens == 1
+            && (act_kind & 0x100) != 0
             && (m1_k13.is_some() || m1_k2.is_some())
             && (self.inter & 31) == 0
             && (self.hidden & 31) == 0
