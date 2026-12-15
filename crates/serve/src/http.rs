@@ -1,8 +1,8 @@
 //! hyper wiring: routing, the two dialects, SSE bodies.
 
 use crate::decisions::{
-    evaluate_decisions, format_openai_response, format_systemone_response, parse_openai_decision,
-    parse_systemone_request, DecisionErr,
+    evaluate_decisions, format_openai_response, format_systemone_response,
+    parse_openai_decision_gated, parse_systemone_request, DecisionErr,
 };
 use crate::{drain_generation_queue, GenReq, ModelDialect, QueuedGenReq, SharedEngine};
 use bytes::Bytes;
@@ -88,7 +88,7 @@ struct SrvCtx {
 impl SrvCtx {
     fn new(engine: SharedEngine, default_effort: Option<String>) -> Arc<Self> {
         let (tok, model_name, max_model_len, dialect, supports_vision, is_qwen4, extra_stops) = {
-            let eng = engine.lock().unwrap();
+            let eng = engine.lock().unwrap_or_else(|p| p.into_inner());
             (
                 eng.tok.clone(),
                 eng.model_name.clone(),
@@ -114,6 +114,26 @@ impl SrvCtx {
             worker_active: AtomicBool::new(false),
         })
     }
+}
+
+/// Resets `worker_active` if the generation worker unwinds while holding the flag, so a
+/// panicking request cannot wedge the queue with no worker ever spawned again.
+struct WorkerActiveGuard<'a> {
+    ctx: &'a SrvCtx,
+    armed: &'a std::cell::Cell<bool>,
+}
+
+impl Drop for WorkerActiveGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed.get() {
+            self.ctx.worker_active.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Cap client `max_tokens` at the model context window; `0` stays "generate nothing".
+fn clamp_max_tokens(raw: u64, max_model_len: u32) -> usize {
+    raw.min(max_model_len as u64) as usize
 }
 
 pub async fn serve(engine: SharedEngine, port: u16) -> anyhow::Result<()> {
@@ -202,7 +222,9 @@ async fn handle(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Response<Bod
         ("POST", "/v1/chat/completions") => chat_completions(ctx, &body).await,
         ("POST", "/v1/messages") => messages(ctx, &body).await,
         ("POST", "/v1/messages/count_tokens") => messages_count_tokens(ctx, &body).await,
-        ("POST", "/v1/decisions") | ("POST", "/decisions") => decisions_openai(ctx, &body).await,
+        ("POST", "/v1/decisions") | ("POST", "/decisions") => {
+            decisions_openai(ctx, danger_zone_images, &body).await
+        }
         ("POST", "/v1/systemone") | ("POST", "/systemone") => {
             decisions_systemone(ctx, &content_type, danger_zone_images, &body).await
         }
@@ -840,9 +862,12 @@ fn enqueue_prepared(
     {
         let ctx_w = ctx.clone();
         tokio::task::spawn_blocking(move || {
+            let armed = std::cell::Cell::new(true);
+            let _guard = WorkerActiveGuard { ctx: &ctx_w, armed: &armed };
             loop {
                 drain_generation_queue(&ctx_w.engine, &ctx_w.queue);
                 ctx_w.worker_active.store(false, Ordering::Release);
+                armed.set(false);
                 if ctx_w.queue.lock().unwrap().is_empty() {
                     break;
                 }
@@ -853,6 +878,7 @@ fn enqueue_prepared(
                 {
                     break;
                 }
+                armed.set(true);
             }
         });
     }
@@ -1122,7 +1148,10 @@ async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<
         Ok(s) => s,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
-    let max_new = v.get("max_tokens").and_then(|m| m.as_u64()).map(|m| m as usize).unwrap_or(16);
+    let max_new = clamp_max_tokens(
+        v.get("max_tokens").and_then(|m| m.as_u64()).unwrap_or(16),
+        ctx.max_model_len,
+    );
     let echo = v.get("echo").and_then(|b| b.as_bool()).unwrap_or(false);
     let stream = v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
     let include_usage = v
@@ -1224,11 +1253,13 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
     let req = GenReq {
         messages: msgs,
         system: None, // openai carries system inside messages
-        max_new: v.get("max_tokens")
-            .or_else(|| v.get("max_completion_tokens"))
-            .and_then(|m| m.as_u64())
-            .map(|m| m as usize)
-            .unwrap_or(512),
+        max_new: clamp_max_tokens(
+            v.get("max_tokens")
+                .or_else(|| v.get("max_completion_tokens"))
+                .and_then(|m| m.as_u64())
+                .unwrap_or(512),
+            ctx.max_model_len,
+        ),
         sample: sample_of(&v),
         stream: v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false),
         reasoning_effort: v.get("reasoning_effort").and_then(|s| s.as_str()).map(|s| s.to_string()),
@@ -1468,7 +1499,7 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
         Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
     };
     let max_new = match v.get("max_tokens").and_then(|m| m.as_u64()) {
-        Some(m) => m as usize,
+        Some(m) => clamp_max_tokens(m, ctx.max_model_len),
         None => return Ok(err_resp("max_tokens required", StatusCode::BAD_REQUEST)),
     };
     let system = match parse_anthropic_system(v.get("system")) {
@@ -1609,8 +1640,12 @@ fn decision_err_resp(e: DecisionErr) -> Response<Body> {
         .unwrap()
 }
 
-async fn decisions_openai(ctx: Arc<SrvCtx>, body: &[u8]) -> anyhow::Result<Response<Body>> {
-    let parsed = match parse_openai_decision(body) {
+async fn decisions_openai(
+    ctx: Arc<SrvCtx>,
+    danger_zone_images: bool,
+    body: &[u8],
+) -> anyhow::Result<Response<Body>> {
+    let parsed = match parse_openai_decision_gated(body, danger_zone_images) {
         Ok(p) => p,
         Err(e) => return Ok(decision_err_resp(e)),
     };
